@@ -60,12 +60,13 @@ in place.
 
 ## 4. Use it
 
-| Hotkey | Action |
+| Trigger | Action |
 | --- | --- |
 | **Ctrl-Shift-A** on a CALL instruction | Comment a unique 100% match, or open the >=90% chooser. |
-| **Ctrl-Shift-A** with a range selected | Analyze every call in the selection (silent skip on ambiguous). |
+| **Ctrl-Shift-A** with a range selected | Analyze every call in the selection (silent on ambiguous). |
+| **Ctrl-Shift-A** elsewhere in a function | Scan every call in the containing function (silent on ambiguous). |
 | **Ctrl-Alt-A** | Scan the whole file. |
-| *Edit → Plugins → ArgLens* | Same as Ctrl-Shift-A. |
+| **Edit → Plugins → ArgLens** | Scan the whole file (same as Ctrl-Alt-A). |
 
 Comments are tagged with `ArgLens:`. Re-running the plugin updates a
 tagged comment in place; comments you wrote yourself are untouched.

@@ -271,8 +271,10 @@ class ArgLensPlugin(ida_idaapi.plugin_t):
         return ida_idaapi.PLUGIN_KEEP
 
     def run(self, arg):
-        # Menu entry — same as the analyze-here hotkey.
-        action_analyze_here()
+        # Edit > Plugins > ArgLens — runs the full-file scan. Users who
+        # want the targeted single-call mode press Ctrl-Shift-A on the
+        # disassembly view instead.
+        action_scan_file()
 
     def term(self):
         for ctx in STATE.hotkey_ctxs:

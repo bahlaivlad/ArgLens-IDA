@@ -34,11 +34,11 @@ against those arguments, and acts on the result.
 
 ## Hotkeys
 
-| Hotkey | Action |
+| Trigger | Action |
 | --- | --- |
-| **Ctrl-Shift-A** | Analyze the call at the cursor (or every call in the selection). |
+| **Ctrl-Shift-A** | Analyze the call at the cursor (or every call in the selection / containing function). |
 | **Ctrl-Alt-A** | Scan the whole file. |
-| *Edit → Plugins → ArgLens* | Same as Ctrl-Shift-A. |
+| **Edit → Plugins → ArgLens** | Scan the whole file (same as Ctrl-Alt-A). |
 
 ## Install
 
