@@ -24,6 +24,7 @@ import time
 
 import ida_idaapi
 import ida_kernwin
+import ida_funcs
 import idc
 
 # Make our package importable when IDA loads us from the plugins directory.
@@ -117,40 +118,66 @@ def decoded_args_string(entry, parsed):
 # --------------------------------------------------------------------------
 
 def action_analyze_here():
-    """Manual single-site mode. Triggered by the hotkey or menu action."""
+    """Manual mode — triggered by Ctrl-Shift-A or the menu.
+
+    Resolution order:
+      1. If a range is selected → scan every call in it, comment unique
+         100% matches (silent on ambiguous).
+      2. If the cursor sits on a CALL → analyze just that call. Unique
+         100% match comments straight away, otherwise show the chooser.
+      3. If the cursor is anywhere inside a recognised function → scan
+         every call in that function, comment unique 100% matches
+         (silent on ambiguous). This is the case most users hit when
+         they press the hotkey without precisely landing on a call.
+      4. Otherwise → tell the user what to do.
+    """
     if not STATE.ensure_loaded():
         return
-    ea = idc.here()
-    # Selection support: if the user has highlighted a range, scan each
-    # call inside it instead of (or in addition to) the current EA.
+
     sel = _selection_range()
     if sel is not None:
-        sites = list(analyzer.iter_call_sites(sel[0], sel[1]))
-        if not sites:
-            ida_kernwin.msg(f"[ArgLens] no call in selection {sel[0]:X}-{sel[1]:X}.\n")
-            return
-        applied = 0
-        skipped = 0
-        for site in sites:
-            result = _try_apply_single(site, ambiguous_prompt=False)
-            if result == "applied":
-                applied += 1
-            else:
-                skipped += 1
-        ida_kernwin.msg(f"[ArgLens] selection: {applied} commented, {skipped} skipped (ambiguous or no match).\n")
+        _scan_range(sel[0], sel[1], label=f"selection {sel[0]:X}-{sel[1]:X}")
         return
 
-    # Single call site at cursor
-    if analyzer.mnemonic(ea) != "call":
-        # Try the previous instruction if the cursor sits on a fall-through line
-        prev = idc.prev_head(ea)
-        if analyzer.mnemonic(prev) == "call":
-            ea = prev
-        else:
-            ida_kernwin.msg("[ArgLens] cursor is not on a call. Place it on a CALL instruction.\n")
-            return
+    ea = idc.here()
+    if ea == idc.BADADDR:
+        ea = ida_kernwin.get_screen_ea()
 
-    _try_apply_single(ea, ambiguous_prompt=True)
+    # On a call? Single-call mode with the chooser as fallback.
+    if analyzer.mnemonic(ea) == "call":
+        _try_apply_single(ea, ambiguous_prompt=True)
+        return
+    prev = idc.prev_head(ea)
+    if prev != idc.BADADDR and analyzer.mnemonic(prev) == "call":
+        _try_apply_single(prev, ambiguous_prompt=True)
+        return
+
+    # Not on a call — fall back to the containing function.
+    func = ida_funcs.get_func(ea)
+    if func is not None:
+        _scan_range(func.start_ea, func.end_ea,
+                    label=f"function {idc.get_func_name(func.start_ea) or hex(func.start_ea)}")
+        return
+
+    ida_kernwin.msg("[ArgLens] cursor isn't on a call and isn't inside a recognised "
+                    "function. Place it on a CALL, highlight a range, or use Ctrl-Alt-A "
+                    "to scan the whole file.\n")
+
+
+def _scan_range(start_ea: int, end_ea: int, label: str) -> None:
+    sites = list(analyzer.iter_call_sites(start_ea, end_ea))
+    if not sites:
+        ida_kernwin.msg(f"[ArgLens] no call sites in {label}.\n")
+        return
+    counts = {"applied": 0, "ambiguous": 0, "none": 0}
+    for site in sites:
+        result = _try_apply_single(site, ambiguous_prompt=False)
+        counts[result] = counts.get(result, 0) + 1
+    ida_kernwin.msg(
+        f"[ArgLens] {label}: {counts['applied']} commented, "
+        f"{counts['ambiguous']} ambiguous, "
+        f"{counts['none']} no match (of {len(sites)} call sites).\n"
+    )
 
 
 def action_scan_file():
