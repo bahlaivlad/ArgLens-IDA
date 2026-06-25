@@ -169,15 +169,59 @@ def _scan_range(start_ea: int, end_ea: int, label: str) -> None:
     if not sites:
         ida_kernwin.msg(f"[ArgLens] no call sites in {label}.\n")
         return
-    counts = {"applied": 0, "ambiguous": 0, "none": 0}
-    for site in sites:
-        result = _try_apply_single(site, ambiguous_prompt=False)
-        counts[result] = counts.get(result, 0) + 1
+    counts, processed, cancelled = _scan_with_progress(sites, label=label)
+    status = "cancelled" if cancelled else "complete"
     ida_kernwin.msg(
-        f"[ArgLens] {label}: {counts['applied']} commented, "
+        f"[ArgLens] {label} {status}: "
+        f"{counts['applied']} commented, "
         f"{counts['ambiguous']} ambiguous, "
-        f"{counts['none']} no match (of {len(sites)} call sites).\n"
+        f"{counts['none']} no match "
+        f"(of {len(sites)} call sites, {processed} processed).\n"
     )
+
+
+# Show the wait box for any scan that's likely to take more than half a
+# second. Below this threshold the dialog flashes and the scan finishes
+# faster than the box can render.
+PROGRESS_THRESHOLD = 25
+# Cost per scoring step is dominated by the 1500-entry catalog walk;
+# update + cancellability poll every N sites.
+PROGRESS_UPDATE_EVERY = 25
+
+
+def _scan_with_progress(sites, label: str):
+    """Walk `sites`, calling _try_apply_single on each, with an IDA wait
+    box that shows progress and allows the user to cancel.
+
+    Returns (counts_dict, processed_count, cancelled_bool).
+    """
+    counts = {"applied": 0, "ambiguous": 0, "none": 0}
+    total = len(sites)
+    use_wait = total >= PROGRESS_THRESHOLD
+    cancelled = False
+    processed = 0
+
+    if use_wait:
+        ida_kernwin.show_wait_box(f"ArgLens: scanning {label}…\n0 / {total}")
+
+    try:
+        for i, ea in enumerate(sites):
+            if use_wait and (i % PROGRESS_UPDATE_EVERY == 0):
+                if ida_kernwin.user_cancelled():
+                    cancelled = True
+                    break
+                ida_kernwin.replace_wait_box(
+                    f"ArgLens: scanning {label}…\n"
+                    f"{i} / {total}  ·  {counts['applied']} commented"
+                )
+            result = _try_apply_single(ea, ambiguous_prompt=False)
+            counts[result] = counts.get(result, 0) + 1
+            processed = i + 1
+    finally:
+        if use_wait:
+            ida_kernwin.hide_wait_box()
+
+    return counts, processed, cancelled
 
 
 def action_scan_file():
@@ -185,24 +229,33 @@ def action_scan_file():
     if not STATE.ensure_loaded():
         return
     started = time.time()
-    counts = {"applied": 0, "ambiguous": 0, "none": 0}
-    total = 0
-    for ea in analyzer.iter_call_sites():
-        total += 1
-        result = _try_apply_single(ea, ambiguous_prompt=False)
-        counts[result] = counts.get(result, 0) + 1
+
+    # Pre-collect call sites so we can show real progress. iter_call_sites
+    # is a Heads walk — fast even on large IDBs compared to scoring.
+    ida_kernwin.show_wait_box("HIDECANCEL\nArgLens: locating call sites…")
+    try:
+        sites = list(analyzer.iter_call_sites())
+    finally:
+        ida_kernwin.hide_wait_box()
+
+    if not sites:
+        ida_kernwin.msg("[ArgLens] no call sites visited. "
+                        "If this IDB has code outside recognised functions, "
+                        "select the range manually and use Ctrl-Shift-A.\n")
+        return
+
+    counts, processed, cancelled = _scan_with_progress(
+        sites, label="the whole file"
+    )
     elapsed = time.time() - started
+    status = "cancelled" if cancelled else "complete"
     ida_kernwin.msg(
-        f"[ArgLens] scan complete in {elapsed:.1f}s — "
-        f"visited {total} call sites: "
+        f"[ArgLens] scan {status} in {elapsed:.1f}s — "
+        f"processed {processed}/{len(sites)} call sites: "
         f"{counts['applied']} commented (unique 100% match), "
         f"{counts['ambiguous']} ambiguous (multiple 100% matches, skipped), "
         f"{counts['none']} no match.\n"
     )
-    if total == 0:
-        ida_kernwin.msg("[ArgLens] warning: no call sites visited. "
-                        "If this IDB has code outside recognised functions, "
-                        "select the range manually and use Ctrl-Shift-A.\n")
 
 
 def _try_apply_single(call_ea: int, ambiguous_prompt: bool) -> str:
