@@ -158,15 +158,24 @@ def action_scan_file():
     if not STATE.ensure_loaded():
         return
     started = time.time()
-    commented = 0
+    counts = {"applied": 0, "ambiguous": 0, "none": 0}
     total = 0
     for ea in analyzer.iter_call_sites():
         total += 1
-        if _try_apply_single(ea, ambiguous_prompt=False) == "applied":
-            commented += 1
+        result = _try_apply_single(ea, ambiguous_prompt=False)
+        counts[result] = counts.get(result, 0) + 1
     elapsed = time.time() - started
-    ida_kernwin.msg(f"[ArgLens] scan complete: {total} call sites, "
-                    f"{commented} commented, in {elapsed:.1f}s.\n")
+    ida_kernwin.msg(
+        f"[ArgLens] scan complete in {elapsed:.1f}s — "
+        f"visited {total} call sites: "
+        f"{counts['applied']} commented (unique 100% match), "
+        f"{counts['ambiguous']} ambiguous (multiple 100% matches, skipped), "
+        f"{counts['none']} no match.\n"
+    )
+    if total == 0:
+        ida_kernwin.msg("[ArgLens] warning: no call sites visited. "
+                        "If this IDB has code outside recognised functions, "
+                        "select the range manually and use Ctrl-Shift-A.\n")
 
 
 def _try_apply_single(call_ea: int, ambiguous_prompt: bool) -> str:

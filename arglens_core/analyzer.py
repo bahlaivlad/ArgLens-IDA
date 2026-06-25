@@ -265,22 +265,47 @@ def collect_call_args(call_ea: int) -> List[str]:
 # --------------------------------------------------------------------------
 
 def iter_call_sites(start_ea: Optional[int] = None, end_ea: Optional[int] = None):
-    """Yields the EA of every `call` instruction in the executable segments
-    (or in the given range)."""
-    if start_ea is None or end_ea is None:
-        for seg_ea in idautils.Segments():
-            seg = ida_segment.getseg(seg_ea)
-            if seg is None:
-                continue
-            if not (seg.perm & ida_segment.SEGPERM_EXEC):
-                continue
-            for ea in idautils.Heads(seg.start_ea, seg.end_ea):
-                if mnemonic(ea) == "call":
-                    yield ea
+    """Yields the EA of every `call` instruction in the IDB.
+
+    When called without bounds, walks every defined function (this catches
+    code even if the segment's permission flags aren't set — some older or
+    hand-built IDBs leave `seg.perm` at 0, which would have skipped the
+    segment under a SEGPERM_EXEC-filtered scan). Falls back to a flat
+    segment walk for code that lives outside any recognised function.
+    """
+    if start_ea is not None and end_ea is not None:
+        for ea in idautils.Heads(start_ea, end_ea):
+            if mnemonic(ea) == "call":
+                yield ea
         return
-    for ea in idautils.Heads(start_ea, end_ea):
-        if mnemonic(ea) == "call":
-            yield ea
+
+    seen: set = set()
+
+    # 1) Calls inside every recognised function. This is the fast path and
+    #    covers the vast majority of code.
+    for func_ea in idautils.Functions():
+        func = ida_funcs.get_func(func_ea)
+        if not func:
+            continue
+        for ea in idautils.Heads(func.start_ea, func.end_ea):
+            if mnemonic(ea) == "call":
+                seen.add(ea)
+                yield ea
+
+    # 2) Anything in a code segment that wasn't already yielded. Catches
+    #    inline-asm fragments, orphan instructions, and IDBs where the
+    #    segment perm bits aren't set.
+    for seg_ea in idautils.Segments():
+        seg = ida_segment.getseg(seg_ea)
+        if seg is None:
+            continue
+        if seg.type != ida_segment.SEG_CODE and not (seg.perm & ida_segment.SEGPERM_EXEC):
+            continue
+        for ea in idautils.Heads(seg.start_ea, seg.end_ea):
+            if ea in seen:
+                continue
+            if mnemonic(ea) == "call":
+                yield ea
 
 
 def call_target_name(call_ea: int) -> Optional[str]:
