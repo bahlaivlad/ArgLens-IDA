@@ -19,6 +19,22 @@ from typing import Any, Dict, Iterable, List, Optional
 # Argument parsing
 # --------------------------------------------------------------------------
 
+def _sign_extended_32(s: str) -> Optional[int]:
+    """x64 code loads negative 32-bit constants sign-extended to 64 bits:
+    `mov rcx, 0FFFFFFFF80000002h` is HKEY_LOCAL_MACHINE, `0FFFFFFFFFFFFFFFFh`
+    is -1. Read them as the 32-bit negative they stand for (as app.js does)."""
+    if re.match(r"^0x[0-9a-fA-F]+$", s):
+        hexdigits = s[2:]
+    elif re.match(r"^[0-9a-fA-F]+h$", s, re.I):
+        hexdigits = s[:-1]
+    else:
+        return None
+    hexdigits = hexdigits.lstrip("0")
+    if len(hexdigits) != 16 or not re.match(r"^ffffffff[89a-f]", hexdigits, re.I):
+        return None
+    return int(hexdigits[8:], 16) - 0x100000000
+
+
 def parse_number(raw: str) -> Optional[int]:
     if not raw:
         return None
@@ -32,6 +48,9 @@ def parse_number(raw: str) -> Optional[int]:
     s = re.sub(r"^offset\s+", "", s, flags=re.I)
     s = re.sub(r"^large\s+", "", s, flags=re.I)
     s = s.split()[0].rstrip(",")
+    sign_extended = _sign_extended_32(s)
+    if sign_extended is not None:
+        return sign_extended
     try:
         if re.match(r"^-?0x[0-9a-fA-F]+$", s):
             return int(s, 16)
@@ -172,6 +191,14 @@ def param_type_groups(spec: Dict[str, Any], signature: str) -> set:
     return groups
 
 
+def catalog_param_type(entry: Dict[str, Any], index: int) -> str:
+    cached = entry.get("_paramTypes")
+    if cached is None:
+        cached = [normalized_param_type(sig) for sig in entry["signature"]]
+        entry["_paramTypes"] = cached
+    return cached[index]
+
+
 def catalog_param_groups(entry: Dict[str, Any], index: int) -> set:
     cached = entry.get("_paramGroups")
     if cached is None:
@@ -247,11 +274,56 @@ def flag_result(flag_defs: Dict[str, Dict[int, str]], group: str, value: int) ->
 _POINTER_KINDS = {"ptr", "stringptr", "codeptr", "outptr", "handle"}
 
 
-def score_param(spec: Dict[str, Any], arg: Dict[str, Any], flag_defs: Dict[str, Dict[int, str]]) -> Dict[str, Any]:
+# Predefined registry root keys (winreg.h). x64 code passes them
+# sign-extended (0xFFFFFFFF80000002), which parse_number reads as negative.
+PREDEFINED_HKEYS: Dict[int, str] = {
+    0x80000000: "HKEY_CLASSES_ROOT",
+    0x80000001: "HKEY_CURRENT_USER",
+    0x80000002: "HKEY_LOCAL_MACHINE",
+    0x80000003: "HKEY_USERS",
+    0x80000004: "HKEY_PERFORMANCE_DATA",
+    0x80000005: "HKEY_CURRENT_CONFIG",
+    0x80000006: "HKEY_DYN_DATA",
+    0x80000007: "HKEY_CURRENT_USER_LOCAL_SETTINGS",
+    0x80000050: "HKEY_PERFORMANCE_TEXT",
+    0x80000060: "HKEY_PERFORMANCE_NLSTEXT",
+}
+
+
+def predefined_hkey_name(value: Optional[int]) -> Optional[str]:
+    if value is None or value == 0:
+        return None
+    key = value & 0xFFFFFFFF if -0x80000000 <= value < 0 else value
+    return PREDEFINED_HKEYS.get(key)
+
+
+def _score_by_param_type(param_type: str, value: int) -> Optional[Dict[str, Any]]:
+    """Rules that depend on the parameter's declared C type rather than its
+    catalog kind. Returns a full score_param result, or None to fall through."""
+    if param_type == "HKEY" and value != 0:
+        name = predefined_hkey_name(value)
+        if name:
+            return {"score": 24, "maxScore": 24, "note": name, "compatible": True}
+        # Anything else must be a key handle from RegOpenKeyEx/RegCreateKeyEx:
+        # a small positive handle value, never an address like 0x140000000.
+        if value < 0 or value >= 0x80000000:
+            return {"score": 0, "note": "not a predefined key or an opened key handle", "compatible": False}
+    if param_type in ("HMODULE", "HINSTANCE") and value > 0 and value % 0x10000 == 0:
+        # Modules load at 64 KB-aligned bases (0x400000, 0x140000000, ...).
+        return {"score": 10, "maxScore": 10, "note": "module base address", "compatible": True}
+    return None
+
+
+def score_param(spec: Dict[str, Any], arg: Dict[str, Any], flag_defs: Dict[str, Dict[int, str]],
+                param_type: str = "") -> Dict[str, Any]:
     if arg["unknown"]:
         return {"score": 0, "note": "unknown", "compatible": True, "neutral": True}
     if arg["value"] is None:
         return {"score": 0, "note": "unparsed value", "compatible": False}
+
+    typed = _score_by_param_type(param_type, arg["value"])
+    if typed:
+        return typed
 
     value: int = arg["value"]
     # Substitute -1 -> 0xFFFFFFFF on unsigned-typed slots (all-ones sentinel)
@@ -414,7 +486,7 @@ def score_api(entry: Dict[str, Any], args: List[Dict[str, Any]], flag_defs: Dict
         if args[i].get("typeGroup"):
             result = score_type_group(entry, i, args[i])
         else:
-            result = score_param(spec, args[i], flag_defs)
+            result = score_param(spec, args[i], flag_defs, catalog_param_type(entry, i))
         if not result["compatible"]:
             return None
         score += result["score"]
@@ -451,7 +523,7 @@ def score_api(entry: Dict[str, Any], args: List[Dict[str, Any]], flag_defs: Dict
     percent = round((score / max_score) * 100)
     clamped = max(0, min(100, percent))
     confidence = "Strong" if clamped >= 85 else "Possible" if clamped >= 60 else "Loose"
-    out = {k: v for k, v in entry.items() if k != "_paramGroups"}
+    out = {k: v for k, v in entry.items() if k not in ("_paramGroups", "_paramTypes")}
     out.update({"score": clamped, "confidence": confidence, "evidence": evidence})
     return out
 
@@ -493,9 +565,11 @@ def load_data(plugin_dir: str) -> tuple[list, Dict[str, Dict[int, str]]]:
 # Decoded value formatter (used in IDA comments)
 # --------------------------------------------------------------------------
 
-def format_arg_decoded(arg: Dict[str, Any], spec: Dict[str, Any], flag_defs: Dict[str, Dict[int, str]]) -> str:
+def format_arg_decoded(arg: Dict[str, Any], spec: Dict[str, Any], flag_defs: Dict[str, Dict[int, str]],
+                       signature: str = "") -> str:
     """Render a human-friendly form of an argument value, decoding flag names
-    when the spec is bound to a FLAG_DEFS group."""
+    when the spec is bound to a FLAG_DEFS group and predefined registry keys
+    on HKEY parameters."""
     if arg.get("unknown"):
         return "?"
     if arg.get("typeGroup"):
@@ -503,6 +577,10 @@ def format_arg_decoded(arg: Dict[str, Any], spec: Dict[str, Any], flag_defs: Dic
     value = arg["value"]
     if value is None:
         return "?"
+    if signature and normalized_param_type(signature) == "HKEY":
+        name = predefined_hkey_name(value)
+        if name:
+            return name
     if spec.get("unsigned") and value == -1:
         value = 0xFFFFFFFF
 

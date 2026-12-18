@@ -15446,6 +15446,38 @@
     "system": false
   },
   {
+    "name": "LoadStringA/W",
+    "module": "user32",
+    "category": "Loader",
+    "signature": [
+      "HINSTANCE hInstance",
+      "UINT uID",
+      "LPTSTR lpBuffer",
+      "int cchBufferMax"
+    ],
+    "params": [
+      {
+        "kind": "handle",
+        "nullGood": true
+      },
+      {
+        "kind": "integer",
+        "zeroGood": true,
+        "unsigned": true
+      },
+      {
+        "kind": "outptr"
+      },
+      {
+        "kind": "size",
+        "zeroGood": true,
+        "nonNegative": true
+      }
+    ],
+    "system": false,
+    "manual": true
+  },
+  {
     "name": "LocalAlloc",
     "module": "kernel32",
     "category": "Memory",

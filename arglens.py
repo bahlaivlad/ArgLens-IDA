@@ -108,8 +108,8 @@ def rank_for_call(call_ea: int):
 def decoded_args_string(entry, parsed):
     """Format the call args (with flag-name decoding) for use in a comment."""
     parts = []
-    for spec, arg in zip(entry["params"], parsed):
-        parts.append(scoring.format_arg_decoded(arg, spec, STATE.flag_defs))
+    for spec, arg, signature in zip(entry["params"], parsed, entry["signature"]):
+        parts.append(scoring.format_arg_decoded(arg, spec, STATE.flag_defs, signature))
     return ", ".join(parts)
 
 
