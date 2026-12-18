@@ -11,6 +11,7 @@ Public API:
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -248,23 +249,26 @@ def normalize_constant_value(value: int) -> int:
 
 
 def flag_result(flag_defs: Dict[str, Dict[int, str]], group: str, value: int) -> Dict[str, Any]:
+    """Port of flagResult in app.js — keep the two identical.
+
+    `exact` means the value is itself a listed constant. Otherwise `names`
+    are the listed masks fully contained in the (32-bit) value and
+    `remaining` is the bits none of them cover."""
     defs = flag_defs.get(group)
-    if not defs:
-        return {"names": [], "remaining": value & 0xFFFFFFFF, "exact": False}
-    if value == 0:
-        return {"names": [defs[0]] if 0 in defs else [], "remaining": 0, "exact": True}
+    if not defs or value is None:
+        return {"names": [], "remaining": (value or 0) & 0xFFFFFFFF, "exact": False}
     norm = normalize_constant_value(value)
-    remaining = norm & 0xFFFFFFFF
+    if norm in defs:
+        return {"names": [defs[norm]], "remaining": 0, "exact": True}
+    original = norm & 0xFFFFFFFF
+    remaining = original
     names: List[str] = []
-    # Try bits from largest down so combinations like ALL_ACCESS get
-    # consumed before component flags.
-    for bit in sorted((k for k in defs.keys() if k > 0), key=lambda k: (-k & 0xFFFFFFFF, -k)):
+    for bit in sorted((k for k in defs.keys() if k > 0), reverse=True):
         bit_u = bit & 0xFFFFFFFF
-        if bit_u > 0 and (remaining & bit_u) == bit_u:
+        if (original & bit_u) == bit_u:
             names.append(defs[bit])
-            remaining = remaining & (~bit_u & 0xFFFFFFFF)
-    exact = norm == 0 or remaining == 0
-    return {"names": names, "remaining": remaining, "exact": exact}
+            remaining &= ~bit_u & 0xFFFFFFFF
+    return {"names": names, "remaining": remaining, "exact": False}
 
 
 # --------------------------------------------------------------------------
@@ -437,11 +441,12 @@ def score_param(spec: Dict[str, Any], arg: Dict[str, Any], flag_defs: Dict[str, 
 
 
 def _is_pointerish(value: int) -> bool:
-    if value <= 0:
-        return False
-    if value < 0x10000:
-        return False
-    return True
+    """User-mode address ranges: 32-bit user space (64 KB .. 2 GB) and x64
+    user space above 4 GB (image bases at 0x140000000, heaps, stacks). The
+    0x80000000..0xFFFFFFFF band is left out: there a value is far more often
+    a constant (GENERIC_READ, INFINITE, predefined HKEYs) than an address.
+    Keep in sync with isPointerish in ArgLens's app.js."""
+    return 0x10000 <= value < 0x80000000 or 0x100000000 <= value <= 0x7FFFFFFFFFFF
 
 
 # --------------------------------------------------------------------------
@@ -520,7 +525,9 @@ def score_api(entry: Dict[str, Any], args: List[Dict[str, Any]], flag_defs: Dict
         score += 2
         max_score += 2
 
-    percent = round((score / max_score) * 100)
+    # Math.round semantics (half up), not Python's round-half-to-even, so
+    # scores match the web app exactly.
+    percent = math.floor((score / max_score) * 100 + 0.5)
     clamped = max(0, min(100, percent))
     confidence = "Strong" if clamped >= 85 else "Possible" if clamped >= 60 else "Loose"
     out = {k: v for k, v in entry.items() if k not in ("_paramGroups", "_paramTypes")}
