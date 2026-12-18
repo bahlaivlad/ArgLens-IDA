@@ -1,7 +1,7 @@
 """Port of the ArgLens web app's scoring engine. Pure Python, no IDA deps.
 
 Public API:
-    parse_argument(text) -> {raw, unknown, value}
+    parse_argument(text) -> {raw, unknown, value[, typeGroup]}
     score_api(entry, args, flag_defs) -> {..., score, confidence, evidence}
     rank(catalog, args, flag_defs) -> [scored entries], sorted by score desc
 
@@ -46,12 +46,163 @@ def parse_number(raw: str) -> Optional[int]:
     return None
 
 
+# --------------------------------------------------------------------------
+# Type groups (port of TYPE_GROUPS in app.js)
+#
+# An argument can be described by what it is rather than by its value:
+# "string", "LPWSTR", "char *", "HANDLE", ... parse to a group id, and a
+# candidate is kept only when its parameter's declared C type is in that
+# group.
+# --------------------------------------------------------------------------
+
+TYPE_GROUPS: List[Dict[str, Any]] = [
+    {
+        "id": "string", "label": "String", "weight": 24,
+        "aliases": re.compile(r"^(?:str(?:ing)?|text|(?:const\s+)?(?:LPC?[TW]?STR|PC?[TW]?STR|PC?Z?W?SZ|LPC?W?CH|PC?W?CH|BSTR|LPC?OLESTR|PC?UNICODE_STRING|UNICODE_STRING|PC?ANSI_STRING|ANSI_STRING|POEM_STRING|(?:unsigned\s+)?(?:char|wchar_t|WCHAR|CHAR|TCHAR|OLECHAR)\s*\*))$", re.I),
+    },
+    {
+        "id": "callback", "label": "Callback", "weight": 24,
+        "aliases": re.compile(r"^(?:callback|cb|code|func(?:tion)?|fn|proc|routine|FARPROC|LP\w*ROUTINE|P\w*CALLBACK\w*)$", re.I),
+    },
+    {
+        "id": "handle", "label": "Handle", "weight": 18,
+        # Case-sensitive so "hex" or "hi" are not read as an H* handle type.
+        "aliases": re.compile(r"^(?:[Hh]andle|H[A-Z][A-Z0-9_]*|[Ss]ocket|SOCKET|SC_HANDLE)$"),
+    },
+    {
+        "id": "pointer", "label": "Pointer", "weight": 12,
+        "aliases": re.compile(r"^(?:ptr|pointer|addr(?:ess)?|buf(?:fer)?|out|(?:const\s+)?void\s*\*|L?PC?VOID|L?PBYTE|BYTE\s*\*)$", re.I),
+    },
+    {
+        "id": "bool", "label": "BOOL", "weight": 18,
+        "aliases": re.compile(r"^(?:bool(?:ean)?)$", re.I),
+    },
+    {
+        "id": "flags", "label": "Flags / enum", "weight": 18,
+        "aliases": re.compile(r"^(?:flags?|enum|mask|ACCESS_MASK|REGSAM)$", re.I),
+    },
+    {
+        "id": "number", "label": "Number", "weight": 8,
+        "aliases": re.compile(r"^(?:num(?:ber)?|int(?:eger)?|DWORD(?:64)?|ULONG(?:64|_PTR)?|U?INT(?:32|64)?|U?LONG|WORD|SIZE_T|size(?:_t)?|len(?:gth)?|count)$", re.I),
+    },
+]
+
+TYPE_GROUP_BY_ID: Dict[str, Dict[str, Any]] = {g["id"]: g for g in TYPE_GROUPS}
+
+
+def parse_type_group(text: str) -> Optional[str]:
+    s = re.sub(r"\s+", " ", text.strip())
+    for group in TYPE_GROUPS:
+        if group["id"] == s.lower() or group["aliases"].match(s):
+            return group["id"]
+    return None
+
+
+# Which type groups a catalog parameter belongs to, read from its declared
+# C type (the catalog's `kind` is a scoring hint and is noisy for this).
+_STRING_TYPE_RE = re.compile(r"^(?:LPC?[TW]?STR|PC?[TW]?STR|PC?Z?W?SZ|LPC?W?CH|PC?W?CH|PC?[WT]?CHAR|BSTR|LPC?OLESTR|PC?UNICODE_STRING|PC?ANSI_STRING|POEM_STRING|PC?STRING|(?:unsigned )?(?:char|wchar_t|WCHAR|CHAR|TCHAR|OLECHAR) \*)$")
+_CALLBACK_TYPE_RE = re.compile(r"(?:ROUTINE\d*|CALLBACK[A-Z]?\d*|PROC[AW]?|HANDLER|FARPROC)$")
+_ENUM_TYPE_RE = re.compile(r"(?:CLASS|_POLICY|_LEVELS?|_OPS|_TYPE|_FORMAT|_ACCESSOR|_MODE|_USE)$")
+_HANDLE_TYPE_RE = re.compile(r"^(?:HANDLE|H[A-Z][A-Z0-9_]*|SOCKET|SC_HANDLE|\w+_HANDLE|PTP_(?:POOL|TIMER|WORK|WAIT|IO|CLEANUP_GROUP|CALLBACK_INSTANCE))$")
+# P-prefixed names ending like an enum (PADMINISTRATOR_POWER_POLICY) are
+# pointers, except the real enums that merely start with P.
+_P_PREFIXED_POINTER_RE = re.compile(r"^L?P(?!ROCESS|OWER_|RIORITY)[A-Z]")
+
+
+def split_signature_param(signature: str) -> tuple[str, str]:
+    """`"LPCWSTR lpName"` -> (`"LPCWSTR"`, `"lpName"`)."""
+    parts = re.sub(r"\s+", " ", signature).strip().split(" ")
+    name = parts.pop().lstrip("*") if parts else ""
+    return (" ".join(parts) or signature.strip(), name)
+
+
+_C_BASE_TYPES = {"char", "short", "int", "long", "unsigned", "signed", "float", "double",
+                 "void", "size_t", "wchar_t", "u_short", "u_long", "u_int"}
+
+
+def normalized_param_type(signature: str) -> str:
+    parts = re.sub(r"\s+", " ", signature).strip().split(" ")
+    name = parts.pop() if parts else ""
+    stars = re.match(r"^\*+", name)
+    # Drop SAL annotations (_Frees_ptr_opt_, __drv_aliasesMem).
+    t = " ".join(p for p in parts if not re.match(r"^_\w*_$|^__drv_\w+$", p))
+    t = re.sub(r"\b(?:const|CONST|volatile)\b", "", t)
+    t = re.sub(r"\s*\[\]", " *", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    # Macro placeholders ("type arg", "h arg") carry no C type: let the
+    # catalog's kind decide.
+    if re.match(r"^[a-z]\w*$", t) and t not in _C_BASE_TYPES:
+        t = ""
+    if stars:
+        t = f"{t} {stars.group(0)}"
+    t = re.sub(r"\s*\*", " *", t).replace("* *", "**")
+    return t.strip()
+
+
+def param_type_groups(spec: Dict[str, Any], signature: str) -> set:
+    t = normalized_param_type(signature or "")
+    kind = spec.get("kind")
+    groups: set = set()
+    has_star = "*" in t
+    is_string = bool(_STRING_TYPE_RE.match(t)) or (kind == "stringptr" and not has_star)
+    is_callback = kind == "codeptr" or (not has_star and bool(_CALLBACK_TYPE_RE.search(t)))
+    is_enum_type = (not has_star and bool(_ENUM_TYPE_RE.search(t))
+                    and not _P_PREFIXED_POINTER_RE.match(t))
+    is_handle = (not has_star and not is_enum_type
+                 and (bool(_HANDLE_TYPE_RE.match(t)) or kind == "handle"))
+    is_pointer = (is_string or is_callback or has_star
+                  or (not is_handle and not is_enum_type and bool(re.match(r"^L?P[A-Z0-9_]", t)))
+                  or (not t and kind in {"ptr", "stringptr", "codeptr", "outptr"}))
+
+    if is_string:
+        groups.add("string")
+    if is_callback:
+        groups.add("callback")
+    if is_handle:
+        groups.add("handle")
+    if is_pointer:
+        groups.add("pointer")
+    if not is_pointer and not is_handle:
+        groups.add("number")
+        if kind == "bool" or re.match(r"^BOOL(?:EAN)?$", t):
+            groups.add("bool")
+        if (kind in {"flags", "enum"} or is_enum_type
+                or re.match(r"^(?:ACCESS_MASK|REGSAM|SECURITY_INFORMATION)$", t)):
+            groups.add("flags")
+    return groups
+
+
+def catalog_param_groups(entry: Dict[str, Any], index: int) -> set:
+    cached = entry.get("_paramGroups")
+    if cached is None:
+        cached = [param_type_groups(spec, entry["signature"][i])
+                  for i, spec in enumerate(entry.get("params") or [])]
+        entry["_paramGroups"] = cached
+    return cached[index]
+
+
+def score_type_group(entry: Dict[str, Any], index: int, arg: Dict[str, Any]) -> Dict[str, Any]:
+    group = TYPE_GROUP_BY_ID[arg["typeGroup"]]
+    param_type = split_signature_param(entry["signature"][index])[0]
+    if arg["typeGroup"] not in catalog_param_groups(entry, index):
+        return {"score": 0, "note": f"{param_type} is not a {group['label'].lower()}", "compatible": False}
+    return {
+        "score": group["weight"],
+        "maxScore": group["weight"],
+        "note": f"{group['label'].lower()} type ({param_type})",
+        "compatible": True,
+    }
+
+
 def parse_argument(raw: Any) -> Dict[str, Any]:
     text = "" if raw is None else str(raw).strip()
     if not text or re.match(r"^(unknown|\?|unk)$", text, re.I):
         return {"raw": text or "unknown", "unknown": True, "value": None}
     value = parse_number(text)
     if value is None:
+        type_group = parse_type_group(text)
+        if type_group:
+            return {"raw": text, "unknown": False, "value": None, "typeGroup": type_group}
         return {"raw": text, "unknown": True, "value": None}
     # Reject values past 53-bit precision — they're not legitimate
     # handle/flag/access-mask values, and JavaScript-style sentinels can
@@ -260,12 +411,15 @@ def score_api(entry: Dict[str, Any], args: List[Dict[str, Any]], flag_defs: Dict
     max_score = base
     evidence = []
     for i, spec in enumerate(params):
-        result = score_param(spec, args[i], flag_defs)
+        if args[i].get("typeGroup"):
+            result = score_type_group(entry, i, args[i])
+        else:
+            result = score_param(spec, args[i], flag_defs)
         if not result["compatible"]:
             return None
         score += result["score"]
         if not result.get("neutral"):
-            max_score += _max_score_for_param(spec)
+            max_score += result.get("maxScore", _max_score_for_param(spec))
         evidence.append({
             "index": i + 1,
             "signature": entry["signature"][i],
@@ -279,15 +433,15 @@ def score_api(entry: Dict[str, Any], args: List[Dict[str, Any]], flag_defs: Dict
     if entry["name"] == "VirtualAlloc" and len(args) == 4:
         if args[0]["value"] == 0:
             score += 10; max_score += 10
-        elif not args[0]["unknown"]:
+        elif args[0]["value"] is not None:
             max_score += 10
         if args[2]["value"] == 0x3000:
             score += 18; max_score += 18
-        elif not args[2]["unknown"]:
+        elif args[2]["value"] is not None:
             max_score += 18
         if args[3]["value"] == 0x40:
             score += 20; max_score += 20
-        elif not args[3]["unknown"]:
+        elif args[3]["value"] is not None:
             max_score += 20
 
     if entry.get("system"):
@@ -297,7 +451,7 @@ def score_api(entry: Dict[str, Any], args: List[Dict[str, Any]], flag_defs: Dict
     percent = round((score / max_score) * 100)
     clamped = max(0, min(100, percent))
     confidence = "Strong" if clamped >= 85 else "Possible" if clamped >= 60 else "Loose"
-    out = dict(entry)
+    out = {k: v for k, v in entry.items() if k != "_paramGroups"}
     out.update({"score": clamped, "confidence": confidence, "evidence": evidence})
     return out
 
@@ -344,6 +498,8 @@ def format_arg_decoded(arg: Dict[str, Any], spec: Dict[str, Any], flag_defs: Dic
     when the spec is bound to a FLAG_DEFS group."""
     if arg.get("unknown"):
         return "?"
+    if arg.get("typeGroup"):
+        return arg["typeGroup"]
     value = arg["value"]
     if value is None:
         return "?"

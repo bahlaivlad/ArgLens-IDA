@@ -80,19 +80,27 @@ def operand_value(ea: int, n: int) -> Optional[int]:
     return None
 
 
-def imm_or_text(ea: int, n: int) -> str:
-    """Returns a string suitable for parse_argument(): either a numeric
-    literal, an `offset XXX` form for symbol references, or the raw IDA
-    operand text if we can't classify it."""
+def imm_or_text(ea: int, n: int, address_of: bool = False) -> str:
+    """Returns a string suitable for parse_argument(): a numeric literal
+    when the value is known, otherwise the raw IDA operand text (which
+    parses as unknown).
+
+    `address_of` is set for `lea`: it loads the operand's address, not the
+    memory at it, so a direct memory operand (`lea rcx, aKernel32Dll`,
+    `lea rcx, cs:140000000h`) resolves to that address. For mov / push a
+    direct memory operand is a load from memory, whose value we can't
+    know statically, so it stays unknown.
+    """
     op_type = idc.get_operand_type(ea, n)
     if op_type == idc.o_imm:
         v = idc.get_operand_value(ea, n)
         return _format_imm(v)
     if op_type in (idc.o_mem, idc.o_far, idc.o_near):
+        if not address_of:
+            return "unknown"
         v = idc.get_operand_value(ea, n)
-        nm = ida_name.get_name(v)
-        if nm:
-            return f"offset {nm}"
+        if v is None or v == idaapi.BADADDR:
+            return "unknown"
         return _format_imm(v)
     return operand_text(ea, n)
 
@@ -195,14 +203,15 @@ def collect_x64_args(call_ea: int) -> List[str]:
 
         if m in {"mov", "lea"}:
             dst = (idc.print_operand(ea, 0) or "").lower().strip()
+            is_lea = m == "lea"
             canon = _canon_x64_reg(dst)
             if canon and canon in X64_ARG_REGS and canon not in reg_args:
-                reg_args[canon] = imm_or_text(ea, 1)
+                reg_args[canon] = imm_or_text(ea, 1, address_of=is_lea)
                 continue
             # Stack slot: `mov [rsp+0x20], imm`
             offset = _parse_rsp_offset(dst)
             if offset is not None and offset >= 0x20 and offset not in stack_args:
-                stack_args[offset] = imm_or_text(ea, 1)
+                stack_args[offset] = imm_or_text(ea, 1, address_of=is_lea)
                 continue
 
         if m == "xor":
